@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy matplotlib pytest
+
+      - name: Test ContinuousCartPoleEnv
+        run: python -c "
+import sys, numpy as np
+sys.path.insert(0, '.')
+from envs.continuous_cartpole import ContinuousCartPoleEnv, PendulumEnv
+
+# CartPole
+env = ContinuousCartPoleEnv()
+state = env.reset()
+assert state.shape == (4,), f'Wrong state shape: {state.shape}'
+
+# Step with zero action
+next_s, r, done, info = env.step(0.0)
+assert next_s.shape == (4,), 'Wrong next state shape'
+assert isinstance(r, float), 'Reward must be float'
+assert isinstance(done, bool), 'Done must be bool'
+print(f'CartPole OK | state={state.round(3)} | reward={r:.3f}')
+
+# Pendulum
+penv = PendulumEnv()
+s = penv.reset()
+assert s.shape == (3,), f'Wrong pendulum state shape: {s.shape}'
+ns, rp, dp, _ = penv.step(0.5)
+assert ns.shape == (3,)
+print(f'Pendulum OK | state={s.round(3)} | reward={rp:.3f}')
+"
+
+      - name: Test BehaviorCloningAgent
+        run: python -c "
+import sys, numpy as np
+sys.path.insert(0, '.')
+from algorithms.behavioral_cloning import BehaviorCloningAgent, DemonstrationBuffer
+
+# Continuous agent
+agent = BehaviorCloningAgent(state_dim=4, action_dim=1, hidden_dims=[64, 64])
+buf = DemonstrationBuffer()
+for _ in range(100):
+    buf.add(np.random.randn(4), np.array([np.random.randn()]))
+
+states, actions = buf.sample(32)
+loss = agent.train_step(states, actions)
+assert isinstance(loss, float) and loss >= 0, f'Bad loss: {loss}'
+
+action = agent.predict(np.random.randn(4))
+assert action.shape == (1,), f'Wrong action shape: {action.shape}'
+print(f'BC agent OK | loss={loss:.4f} | action={action.round(3)}')
+
+# Discrete agent
+d_agent = BehaviorCloningAgent(state_dim=4, action_dim=2, action_type='discrete')
+states2, actions2 = buf.sample(32)
+actions2_disc = np.random.randint(0, 2, (32,))
+loss2 = d_agent.train_step(states2, actions2_disc)
+assert isinstance(loss2, float), f'Discrete loss not float: {loss2}'
+print(f'Discrete BC OK | loss={loss2:.4f}')
+"
+
+      - name: Test DAggerAgent
+        run: python -c "
+import sys, numpy as np
+sys.path.insert(0, '.')
+from algorithms.behavioral_cloning import BehaviorCloningAgent
+from algorithms.dagger import DAggerAgent
+from envs.continuous_cartpole import ContinuousCartPoleEnv
+
+env = ContinuousCartPoleEnv()
+bc  = BehaviorCloningAgent(state_dim=4, action_dim=1, hidden_dims=[64, 64])
+
+def expert_fn(state):
+    kp, kd = 25.0, 5.0
+    u = -(kp * state[2] + kd * state[3])
+    return np.array([np.clip(u / 10.0, -1.0, 1.0)])
+
+dagger = DAggerAgent(bc_agent=bc, expert_fn=expert_fn,
+                     beta_schedule='linear', n_iterations=2, rollout_steps=100)
+history = dagger.train(env, n_iterations=2)
+
+assert 'train_loss' in history, 'Missing train_loss in history'
+assert len(history['train_loss']) == 2, f'Expected 2 loss entries, got {len(history[\"train_loss\"])}'
+print(f'DAgger OK | iterations=2 | final loss={history[\"train_loss\"][-1]:.4f}')
+"
+
+      - name: Test BC-RNN
+        run: python -c "
+import sys, numpy as np, torch
+sys.path.insert(0, '.')
+from algorithms.bc_rnn import BCRNNAgent, SequenceBuffer
+
+agent = BCRNNAgent(state_dim=4, action_dim=1, hidden_size=64, num_lstm_layers=1, seq_len=10)
+buf = SequenceBuffer()
+for _ in range(5):
+    states  = np.random.randn(50, 4)
+    actions = np.random.randn(50, 1)
+    buf.add_episode(states, actions)
+
+state_seqs, action_seqs = buf.sample_sequences(batch_size=4, seq_len=10)
+loss = agent.train_step(state_seqs, action_seqs)
+assert isinstance(loss, float) and loss >= 0
+
+state  = np.random.randn(4)
+action, hidden = agent.predict(state)
+assert action.shape == (1,), f'Wrong action shape: {action.shape}'
+print(f'BC-RNN OK | loss={loss:.4f} | action={action.round(3)}')
+"
+
+      - name: Test CartPole expert
+        run: python -c "
+import sys, numpy as np
+sys.path.insert(0, '.')
+from envs.continuous_cartpole import ContinuousCartPoleEnv
+from experts.cartpole_expert import CartPoleExpert
+
+env    = ContinuousCartPoleEnv()
+expert = CartPoleExpert()
+
+# Single prediction
+state  = env.reset()
+action = expert.predict(state)
+assert -1.0 <= float(action) <= 1.0, f'Expert action out of range: {action}'
+
+# Short demo collection
+buf = expert.collect_demonstrations(env, n_episodes=5, max_steps=200)
+assert len(buf) > 0, 'No demonstrations collected'
+print(f'Expert OK | demos={len(buf)} transitions | action={action:.3f}')
+"
+
+      - name: Lint (errors only)
+        run: |
+          pip install flake8
+          flake8 algorithms/ envs/ experts/ benchmark/ scripts/ \
+            --max-line-length=120 --select=E9,F63,F7,F82
+
+  generate-plots:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy matplotlib
+      - run: python scripts/generate_imitation_plots.py --out docs/images/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imitation-learning-plots
+          path: docs/images/
+          retention-days: 30

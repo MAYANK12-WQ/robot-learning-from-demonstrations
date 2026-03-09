@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.env
+*.pth
+*.pkl
+checkpoints/
+data/
+runs/
+wandb/
+.DS_Store
